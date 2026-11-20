@@ -82,22 +82,53 @@ clean_classified_tags <- function(col,anti_voter_tags,pro_voter_tags,neutral_tag
   
   
 
+# VRL stopped embedding tags in bills-*.json (Nov 2026); they now live in
+# legislation_tags.json (bill id -> tag id). Rebuild the old shape: one list
+# column per tag group, each cell a data.frame(id, tag) or NULL.
+build_tag_column <- function(bill_ids, cache_dir) {
+  leg_tags <- jsonlite::fromJSON(file.path(cache_dir, "legislation_tags.json"))$data
+  tag_dict <- jsonlite::fromJSON(file.path(cache_dir, "tags.json"))$data
+  links <- leg_tags |>
+    select(bill_id = legislation, tag_id = tag) |>
+    filter(bill_id %in% bill_ids) |>
+    # Links to tags absent from tags.json are deleted tags; drop them
+    inner_join(select(tag_dict, tag_id = id, tag = name, group), by = "tag_id")
+  bill_factor <- factor(links$bill_id, levels = bill_ids)
+  groups <- sort(unique(links$group))
+  cols <- lapply(groups, function(g) {
+    in_group <- links$group == g
+    by_bill <- split(
+      data.frame(id = links$tag_id[in_group], tag = links$tag[in_group]),
+      bill_factor[in_group]
+    )
+    unname(lapply(by_bill, \(x) if (nrow(x) == 0) NULL else x))
+  })
+  names(cols) <- groups
+  tibble::as_tibble(cols)
+}
+
 build_vrl_bill_database <- function(){
   print("loading VRL json from local cache")
   cache_dir <- "data/vrl_cache"
-  years_available <- c(2021, 2022, 2023, 2024, 2025, 2026)
+  years_available <- list.files(cache_dir, pattern = "^bills-\\d{4}\\.json$") |>
+    str_extract("\\d{4}") |>
+    as.integer() |>
+    sort()
   bills_list <- lapply(years_available, function(yr) {
     d <- jsonlite::fromJSON(file.path(cache_dir, paste0("bills-", yr, ".json")))$data
     rownames(d) <- NULL
     if (is.data.frame(d$tags)) {
       d$tags <- d$tags[, names(d$tags) != "", drop = FALSE]
-    } else {
+    } else if (!is.null(d$tags)) {
       d$tags <- lapply(d$tags, function(t) if (is.list(t)) t[names(t) != ""] else t)
     }
     d
   })
   bills <- bind_rows(bills_list)
   bills <- bills[!duplicated(bills$id), ]
+  if (!"tags" %in% names(bills)) {
+    bills$tags <- build_tag_column(bills$id, cache_dir)
+  }
   # Flatten tag-group list columns once; all three tables use them
   flatten_tags <- \(col) map_chr(col, ~if(is.null(.)) '' else str_c(if("tag" %in% names(.)) .[["tag"]] else .[[1]], collapse = ", "))
   bills_flat <- bills |>
@@ -105,6 +136,21 @@ build_vrl_bill_database <- function(){
     mutate(across(c(starts_with("21"), `-Impact`), flatten_tags)) |>
     mutate(across(starts_with("21"), \(x) str_remove_all(x, "null")))
   tags <- jsonlite::fromJSON(file.path(cache_dir, "tags.json"))$data
+  # VRL's public tags.json dropped the redistricting tags in Nov 2026; while they
+  # stay missing, use values frozen from the 10/2/26 run. The frozen file is
+  # local-only (gitignored); without it, redistricting codes are NA.
+  use_frozen_redist <- !"21Rdstrctng" %in% names(bills_flat)
+  if (use_frozen_redist) {
+    frozen_path <- "data/vrl_frozen/rdstrctng_2026-10-02.csv"
+    frozen_redist <- if (file.exists(frozen_path)) {
+      read.csv(frozen_path)
+    } else {
+      warning("21Rdstrctng tags unavailable and ", frozen_path, " missing; REDIST will be NA")
+      data.frame(id = integer(), REDIST = integer(), DATART_RDSTRCTNG = integer(), Rdstrctng = character())
+    }
+    message(sprintf("21Rdstrctng tags unavailable; carrying forward %i frozen bills, %i new bills get NA",
+                    sum(bills_flat$id %in% frozen_redist$id), sum(!bills_flat$id %in% frozen_redist$id)))
+  }
   anti_voter_tags <- c("-Anti-Voter",tags$id[tags$name=="-Anti-Voter"],"Anti-voter",tags$id[tags$name=="Anti-voter"])
   pro_voter_tags <- c("-Pro-Voter",tags$id[tags$name=="-Pro-Voter"],"Pro-voter",tags$id[tags$name=="Pro-voter"])
   neutral_tags <- c("-Neutral",tags$id[tags$name=="-Neutral"],"Neutral",tags$id[tags$name=="Neutral"])
@@ -215,7 +261,20 @@ build_vrl_bill_database <- function(){
            REGGEN = as.integer(REGAGY == 1 | REGAPP == 1 | REGATO == 1 | REGDRV == 1 | REGDTE == 1 |
                                  REGEDY == 1 | REGELE == 1 | REGMSC == 1 | REGPRE == 1))
   for (g in names(vrl_general_cols)) {
-    vrl_bill_database[[g]] <- as.integer(str_length(vrl_bill_database[[vrl_general_cols[[g]]]]) > 0)
+    src <- vrl_bill_database[[vrl_general_cols[[g]]]]
+    # A retired group (e.g. 21Rdstrctng) has no column; no bill carries it
+    vrl_bill_database[[g]] <- if (is.null(src)) 0L else as.integer(str_length(src) > 0)
+  }
+  if (use_frozen_redist) {
+    vrl_bill_database <- vrl_bill_database |>
+      left_join(select(frozen_redist, id, frozen_REDIST = REDIST, DATART_RDSTRCTNG), by = "id") |>
+      mutate(
+        # Bills new since the freeze have unknown redistricting status
+        REDIST = frozen_REDIST,
+        GENERAL_21Rdstrctng = frozen_REDIST,
+        DATART = pmax(DATART, coalesce(DATART_RDSTRCTNG, 0L))
+      ) |>
+      select(-frozen_REDIST, -DATART_RDSTRCTNG)
   }
   vrl_bill_database <- vrl_bill_database |>
     mutate(across(c(NCOAUTHORS, NDEMCOAUTHORS, NREPCOAUTHORS), ~replace_na(., 0))) |>
@@ -264,9 +323,20 @@ build_vrl_bill_database <- function(){
     vrl_provisions[[col]] <- clean_classified_tags(vrl_provisions[[col]], anti_voter_tags, pro_voter_tags, neutral_tags, mixed_tags)
   }
 
-  vrl_provisions <- vrl_provisions |> select(UUID,VRLRATING=`-Impact`,starts_with("21")) 
+  if (use_frozen_redist) {
+    vrl_provisions <- vrl_provisions |>
+      left_join(select(frozen_redist, id, `21Rdstrctng` = Rdstrctng), by = "id")
+  }
+  vrl_provisions <- vrl_provisions |> select(UUID,VRLRATING=`-Impact`,starts_with("21"))
 
   colnames(vrl_provisions) <- str_remove_all(colnames(vrl_provisions),"21")
+  # Column order from the pre-Nov-2026 embedded tags; new groups go last
+  provisions_order <- c("UUID", "VRLRATING", "AVR", "ElctnCrms", "AbsenteeVtg", "BlltRtrnVfctnCure",
+                        "ShftInElctnAthrty", "IntrfrncElctnAdmin", "VtrRgstrn", "SDR", "PAVL",
+                        "InPrsnVtng", "VoterID", "VBMElections", "ElctnDyVtngSts", "ErlyVtngAvlblty",
+                        "VtrLstMntncPrgs", "EmergingIssues", "VtngRstrtn", "IncrcrtdVtng",
+                        "COVIDSttsEmrgncy", "Rdstrctng", "PrfCtznshp")
+  vrl_provisions <- vrl_provisions |> select(any_of(provisions_order), everything())
 
   ####### CREATE VRL PROCESS CHECK  #######
   print("creating process check table")

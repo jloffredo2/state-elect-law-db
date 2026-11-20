@@ -8,11 +8,11 @@ library(rvest)
 library(stringr)
 library(purrr)
 
-# Download fresh VRL data via browser (bypasses Cloudflare)
+# Download fresh VRL data via browser (bypasses Cloudflare).
+# Node inherits VRL_EMAIL/VRL_PASSWORD from ~/.Renviron; passing them via
+# env= would echo them in R's warning on failure.
 message("Downloading VRL data...")
 result <- system2("node", args = "code/download_vrl.js",
-                  env = c(paste0("VRL_EMAIL=", Sys.getenv("VRL_EMAIL")),
-                          paste0("VRL_PASSWORD=", Sys.getenv("VRL_PASSWORD"))),
                   stdout = TRUE, stderr = TRUE)
 message(paste(result, collapse = "\n"))
 # Don't rebuild from a stale cache

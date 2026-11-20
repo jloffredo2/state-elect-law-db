@@ -77,3 +77,6 @@ requirements.txt
 readme.html
 .Rprofile
 .gitattributes
+
+# Local-only frozen VRL codes (see data/vrl_frozen/freeze_redistricting.R)
+data/vrl_frozen/
