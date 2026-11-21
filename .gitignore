@@ -72,7 +72,6 @@ logs/
 .github/
 .playwright-mcp/
 renv/
-renv.lock
 requirements.txt
 readme.html
 .Rprofile
